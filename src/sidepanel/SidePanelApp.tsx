@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AlertTriangle,
   AppWindow,
@@ -18,6 +27,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderTree,
+  Layers,
   LocateFixed,
   PanelLeftOpen,
   PanelRightOpen,
@@ -31,6 +41,7 @@ import {
   Search,
   Settings,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react';
 import type { AiSite, DockTarget } from '../types/ai';
@@ -40,9 +51,12 @@ import type {
   VisitStatsMap,
 } from '../types/bookmark';
 import {
+  AI_IDLE_HIBERNATE_MS,
+  AI_MAX_CONCURRENT_LOADED,
   DEFAULT_AI_SITES,
   addCustomAiSite,
   deleteAiSite,
+  findIdleAiSiteIds,
   normalizeAiUrl,
   pruneLoadedAiIds,
   reorderAiSites,
@@ -50,6 +64,7 @@ import {
   resolveActiveDockTarget,
   resolvePreferredAiSiteId,
   toggleAiSite,
+  touchLoadedAiSite,
   updateAiSite,
 } from '../core/aiSites';
 import {
@@ -113,6 +128,8 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DockRail } from '../components/DockRail';
 import { FolderTreePicker } from '../components/FolderTreePicker';
 import { SidebarSettingsModal } from '../components/SidebarSettingsModal';
+
+const TabSessionsDialog = lazy(() => import('./TabSessionsDialog'));
 
 type SidebarView = 'tree' | 'recent' | 'frequent';
 
@@ -268,6 +285,7 @@ export default function SidePanelApp() {
       : false,
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tabSessionsOpen, setTabSessionsOpen] = useState(false);
   const [pendingLocateId, setPendingLocateId] = useState<string | null>(null);
   const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(
     null,
@@ -330,6 +348,52 @@ export default function SidePanelApp() {
   const [aiManagerOpen, setAiManagerOpen] = useState(false);
   const aiManagerOpenRef = useRef<boolean>(aiManagerOpen);
   aiManagerOpenRef.current = aiManagerOpen;
+  const aiLastActiveAtRef = useRef<Record<string, number>>({});
+  const prevActiveAiIdRef = useRef<string | null>(null);
+  const dragOverCacheRef = useRef<{
+    dragId: string;
+    targetId: string;
+    position: DropPosition;
+    valid: boolean;
+  } | null>(null);
+
+  const activateLoadedAiSite = useCallback((siteId: string) => {
+    const now = Date.now();
+    aiLastActiveAtRef.current[siteId] = now;
+    setLoadedAiIds((prev) => {
+      const { loadedIds, evictedIds } = touchLoadedAiSite(
+        prev,
+        siteId,
+        AI_MAX_CONCURRENT_LOADED,
+      );
+      for (const evictedId of evictedIds) {
+        delete aiLastActiveAtRef.current[evictedId];
+      }
+      return loadedIds;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) return;
+    const listener = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string,
+    ) => {
+      if (areaName !== 'local') return;
+      if (changes.bcp_sidebar_theme) {
+        const nextTheme = changes.bcp_sidebar_theme.newValue;
+        if (
+          nextTheme === 'light' ||
+          nextTheme === 'dark' ||
+          nextTheme === 'system'
+        ) {
+          setThemeMode(nextTheme);
+        }
+      }
+    };
+    chrome.storage.onChanged.addListener(listener);
+    return () => chrome.storage.onChanged.removeListener(listener);
+  }, []);
   const dockOverriddenRef = useRef(false);
   const lastAiIdRef = useRef<string | null>(null);
   const mountedAtRef = useRef<number>(Date.now());
@@ -534,9 +598,7 @@ export default function SidePanelApp() {
             setAiManagerOpen(false);
             lastAiIdRef.current = targetAiId;
             setActiveDockId(targetAiId);
-            setLoadedAiIds((prev) =>
-              prev.includes(targetAiId) ? prev : [...prev, targetAiId],
-            );
+            activateLoadedAiSite(targetAiId);
             void saveActiveDockId(targetAiId);
             void saveLastAiId(targetAiId);
           } else {
@@ -556,9 +618,7 @@ export default function SidePanelApp() {
           setActiveDockId(resolvedDock);
           if (resolvedDock !== 'bookmarks') {
             lastAiIdRef.current = resolvedDock;
-            setLoadedAiIds((prev) =>
-              prev.includes(resolvedDock) ? prev : [...prev, resolvedDock],
-            );
+            activateLoadedAiSite(resolvedDock);
           }
           if (resolvedDock !== savedActiveDockId) {
             void saveActiveDockId(resolvedDock);
@@ -600,7 +660,7 @@ export default function SidePanelApp() {
         locateNode(pendingLocate, tree);
       }
     })();
-  }, [focusSearch, locateNode]);
+  }, [activateLoadedAiSite, focusSearch, locateNode]);
 
   useEffect(() => {
     if (!pendingLocateId || query.trim() || activeView !== 'tree') return;
@@ -663,7 +723,7 @@ export default function SidePanelApp() {
   // Auto-focus search on window focus, visibility change, and shortcut message
   useEffect(() => {
     const isBookmarksActive =
-      activeDockId === 'bookmarks' && !aiManagerOpen && !settingsOpen;
+      activeDockId === 'bookmarks' && !aiManagerOpen && !settingsOpen && !tabSessionsOpen;
     const onFocus = () => {
       if (isBookmarksActive) focusSearch();
     };
@@ -755,9 +815,7 @@ export default function SidePanelApp() {
           setAiManagerOpen(false);
           lastAiIdRef.current = targetAiId;
           setActiveDockId(targetAiId);
-          setLoadedAiIds((prev) =>
-            prev.includes(targetAiId) ? prev : [...prev, targetAiId],
-          );
+          activateLoadedAiSite(targetAiId);
           void saveActiveDockId(targetAiId);
           void saveLastAiId(targetAiId);
         } else {
@@ -808,7 +866,7 @@ export default function SidePanelApp() {
       window.removeEventListener('contextmenu', onWindowContextMenu, true);
       chrome.runtime?.onMessage?.removeListener(onMessage);
     };
-  }, [focusSearch, locateNode, modal, contextMenu, activeDockId, aiManagerOpen, settingsOpen]);
+  }, [activateLoadedAiSite, focusSearch, locateNode, modal, contextMenu, activeDockId, aiManagerOpen, settingsOpen, tabSessionsOpen]);
 
   // Live sync with browser bookmark events (80ms debounce to coalesce batch operations)
   useEffect(() => {
@@ -839,6 +897,7 @@ export default function SidePanelApp() {
     () => new Map(allBookmarks.map((b) => [b.id, b])),
     [allBookmarks],
   );
+  const pinnedIdSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
 
   const pinnedBookmarks = useMemo(
     () =>
@@ -848,10 +907,12 @@ export default function SidePanelApp() {
     [pinnedIds, bookmarkById],
   );
 
+  const deferredQuery = useDeferredValue(query);
   const searchResults = useMemo(
-    () => searchBookmarks(allBookmarks, query, 80),
-    [allBookmarks, query],
+    () => searchBookmarks(allBookmarks, deferredQuery, 80),
+    [allBookmarks, deferredQuery],
   );
+  const isSearchPending = query.trim() !== deferredQuery.trim();
 
   const recentBookmarks = useMemo(
     () => getRecentBookmarks(allBookmarks, 60),
@@ -1013,6 +1074,28 @@ export default function SidePanelApp() {
       await chrome.tabs.update(workbenchTabs[0].id, { active: true });
     } else {
       await chrome.tabs.create({ url: workbenchUrl });
+    }
+  };
+
+  const handleOpenToolboxWorkbench = async () => {
+    if (typeof chrome === 'undefined' || !chrome.tabs || !chrome.runtime?.getURL) {
+      window.open('/toolbox.html', '_blank', 'noopener,noreferrer');
+      return;
+    }
+
+    const toolboxUrl = chrome.runtime.getURL('toolbox.html');
+    const tabs = await chrome.tabs.query({ currentWindow: true });
+    const toolboxTabs = tabs.filter(
+      (t) => (t.url ?? t.pendingUrl)?.startsWith(toolboxUrl) && t.id !== undefined,
+    );
+    const activeToolboxTab = toolboxTabs.find((t) => t.active);
+
+    if (activeToolboxTab?.id !== undefined) {
+      await chrome.tabs.remove(activeToolboxTab.id);
+    } else if (toolboxTabs[0]?.id !== undefined) {
+      await chrome.tabs.update(toolboxTabs[0].id, { active: true });
+    } else {
+      await chrome.tabs.create({ url: toolboxUrl });
     }
   };
 
@@ -1241,8 +1324,34 @@ export default function SidePanelApp() {
 
   const clearDragState = () => {
     clearAutoExpandTimer();
+    dragOverCacheRef.current = null;
     setDragItem(null);
     setDropTarget(null);
+  };
+
+  useEffect(() => {
+    dragOverCacheRef.current = null;
+  }, [roots]);
+
+  const canMoveTreeTarget = (
+    dragId: string,
+    targetId: string,
+    position: DropPosition,
+  ): boolean => {
+    const cached = dragOverCacheRef.current;
+    if (
+      cached &&
+      cached.dragId === dragId &&
+      cached.targetId === targetId &&
+      cached.position === position
+    ) {
+      return cached.valid;
+    }
+    const valid = Boolean(
+      computeBookmarkMoveTarget(roots, dragId, targetId, position),
+    );
+    dragOverCacheRef.current = { dragId, targetId, position, valid };
+    return valid;
   };
 
   const getDropPosition = (
@@ -1395,7 +1504,7 @@ export default function SidePanelApp() {
       if (typeof node.url === 'string') {
         const item = bookmarkById.get(node.id);
         if (!item) return null;
-        const isPinned = pinnedIds.includes(item.id);
+        const isPinned = pinnedIdSet.has(item.id);
         const isDragging = dragItem?.source === 'tree' && dragItem.id === item.id;
         const isHighlighted = highlightedNodeId === item.id;
         const activeDrop =
@@ -1421,7 +1530,7 @@ export default function SidePanelApp() {
               if (!dragItem || dragItem.source !== 'tree') return;
               clearAutoExpandTimer();
               const pos = getDropPosition(e, 'bookmark');
-              if (!computeBookmarkMoveTarget(roots, dragItem.id, item.id, pos)) {
+              if (!canMoveTreeTarget(dragItem.id, item.id, pos)) {
                 if (dropTarget?.id === item.id) setDropTarget(null);
                 return;
               }
@@ -1576,7 +1685,7 @@ export default function SidePanelApp() {
                 e,
                 isProtectedRoot ? 'root_folder' : 'folder',
               );
-              if (!computeBookmarkMoveTarget(roots, dragItem.id, node.id, pos)) {
+              if (!canMoveTreeTarget(dragItem.id, node.id, pos)) {
                 if (dropTarget?.id === node.id) setDropTarget(null);
                 clearAutoExpandTimer();
                 return;
@@ -1703,7 +1812,16 @@ export default function SidePanelApp() {
   const applyAiSitesUpdate = (nextSites: AiSite[]) => {
     setAiSites(nextSites);
     void saveAiSites(nextSites);
-    setLoadedAiIds((prev) => pruneLoadedAiIds(prev, nextSites));
+    setLoadedAiIds((prev) => {
+      const pruned = pruneLoadedAiIds(prev, nextSites);
+      const keptSet = new Set(pruned);
+      for (const id of Object.keys(aiLastActiveAtRef.current)) {
+        if (!keptSet.has(id)) {
+          delete aiLastActiveAtRef.current[id];
+        }
+      }
+      return pruned;
+    });
     setActiveDockId((prev) => {
       const resolved = resolveActiveDockTarget(prev, nextSites);
       if (resolved !== prev) {
@@ -1721,7 +1839,7 @@ export default function SidePanelApp() {
     if (target !== 'bookmarks') {
       lastAiIdRef.current = target;
       void saveLastAiId(target);
-      setLoadedAiIds((prev) => (prev.includes(target) ? prev : [...prev, target]));
+      activateLoadedAiSite(target);
     }
   };
 
@@ -1735,6 +1853,7 @@ export default function SidePanelApp() {
   };
 
   const handleUnloadAiSite = (siteId: string) => {
+    delete aiLastActiveAtRef.current[siteId];
     setLoadedAiIds((prev) => prev.filter((id) => id !== siteId));
     setReloadKeys((prev) => ({ ...prev, [siteId]: (prev[siteId] ?? 0) + 1 }));
     if (activeDockId === siteId) {
@@ -1843,6 +1962,48 @@ export default function SidePanelApp() {
     activeDockId === 'bookmarks'
       ? null
       : (aiSites.find((s) => s.id === activeDockId && s.enabled) ?? null);
+  const activeAiId = activeAiSite?.id ?? null;
+
+  useEffect(() => {
+    const now = Date.now();
+    const prevId = prevActiveAiIdRef.current;
+    if (prevId && prevId !== activeAiId) {
+      aiLastActiveAtRef.current[prevId] = now;
+    }
+    if (activeAiId) {
+      aiLastActiveAtRef.current[activeAiId] = now;
+    }
+    prevActiveAiIdRef.current = activeAiId;
+  }, [activeAiId]);
+
+  const hasBackgroundLoadedAi = useMemo(
+    () => loadedAiIds.some((id) => id !== activeAiId),
+    [loadedAiIds, activeAiId],
+  );
+
+  useEffect(() => {
+    if (!hasBackgroundLoadedAi) return;
+    const sweepIdleSites = () => {
+      const now = Date.now();
+      setLoadedAiIds((prev) => {
+        const idleIds = findIdleAiSiteIds(
+          prev,
+          activeAiId,
+          aiLastActiveAtRef.current,
+          now,
+          AI_IDLE_HIBERNATE_MS,
+        );
+        if (idleIds.length === 0) return prev;
+        const idleSet = new Set(idleIds);
+        for (const id of idleIds) {
+          delete aiLastActiveAtRef.current[id];
+        }
+        return prev.filter((id) => !idleSet.has(id));
+      });
+    };
+    const timer = window.setInterval(sweepIdleSites, 60_000);
+    return () => window.clearInterval(timer);
+  }, [hasBackgroundLoadedAi, activeAiId]);
 
   const mountedAiSites = useMemo(() => {
     const loadedSet = new Set(loadedAiIds);
@@ -1907,7 +2068,7 @@ export default function SidePanelApp() {
           }
         >
       {/* Compact Top Bar */}
-      <header className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 px-3 py-2.5 bg-slate-50/80 dark:bg-slate-900/90">
+      <header className="@container flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 px-3 py-2.5 bg-slate-50/80 dark:bg-slate-900/90">
         <div className="flex items-center gap-2 min-w-0">
           {dockCollapsed && effectiveDockPosition === 'left' && (
             <button
@@ -1932,7 +2093,7 @@ export default function SidePanelApp() {
           </div>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => handleBookmarkCurrentTab('1')}
@@ -1940,6 +2101,16 @@ export default function SidePanelApp() {
             title="收藏当前网页"
           >
             <BookmarkPlus className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setTabSessionsOpen(true)}
+            className="rounded-lg p-1.5 text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 hover:text-blue-600 dark:hover:text-blue-400 border border-transparent hover:border-slate-200 dark:hover:border-slate-700 transition-colors cursor-pointer"
+            title="标签页会话"
+            aria-label="标签页会话"
+            aria-haspopup="dialog"
+          >
+            <Layers className="h-4 w-4" />
           </button>
           <button
             type="button"
@@ -1955,12 +2126,23 @@ export default function SidePanelApp() {
           </button>
           <button
             type="button"
+            onClick={() => void handleOpenToolboxWorkbench()}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-blue-300 dark:hover:border-blue-700 hover:text-blue-600 dark:hover:text-blue-400 shadow-2xs transition-colors cursor-pointer"
+            title="打开开发工具箱（已打开时切换定位，当前页再次点击关闭）"
+            aria-label="开发工具箱"
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            <span className="@max-[270px]:hidden">工具</span>
+          </button>
+          <button
+            type="button"
             onClick={handleOpenCleanerWorkbench}
             className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium shadow-xs transition-colors cursor-pointer bg-blue-600 text-white hover:bg-blue-700"
             title="打开清理工作台（已打开时切换定位，当前页再次点击关闭）"
+            aria-label="清理工作台"
           >
             <Radar className="h-3.5 w-3.5" />
-            <span>清理</span>
+            <span className="@max-[270px]:hidden">清理</span>
           </button>
           {dockCollapsed && effectiveDockPosition === 'right' && (
             <button
@@ -2067,12 +2249,12 @@ export default function SidePanelApp() {
           <div className="space-y-1">
             {searchResults.length === 0 ? (
               <div className="py-12 text-center text-xs text-slate-400">
-                未找到匹配 “{query}” 的书签
+                {isSearchPending ? '正在搜索…' : `未找到匹配 “${query}” 的书签`}
               </div>
             ) : (
               searchResults.map((item, idx) => {
                 const isActive = idx === activeIndex;
-                const isPinned = pinnedIds.includes(item.id);
+                const isPinned = pinnedIdSet.has(item.id);
                 return (
                   <div
                     key={item.id}
@@ -2104,13 +2286,13 @@ export default function SidePanelApp() {
                         style={{ fontSize: `${fontSize}px` }}
                         className="font-medium text-slate-900 dark:text-slate-100 truncate"
                       >
-                        <HighlightText text={item.title} query={query} />
+                        <HighlightText text={item.title} query={deferredQuery} />
                       </div>
                       <div
                         style={{ fontSize: `${subFontSize}px` }}
                         className="mt-0.5 text-slate-500 dark:text-slate-400 truncate"
                       >
-                        <HighlightText text={item.url} query={query} />
+                        <HighlightText text={item.url} query={deferredQuery} />
                       </div>
                       <div
                         style={{ fontSize: `${Math.max(10, subFontSize - 1)}px` }}
@@ -2118,7 +2300,7 @@ export default function SidePanelApp() {
                       >
                         <HighlightText
                           text={item.folderPath.join(' / ') || '根目录'}
-                          query={query}
+                          query={deferredQuery}
                         />
                       </div>
                     </div>
@@ -2191,7 +2373,7 @@ export default function SidePanelApp() {
               </div>
             ) : (
               recentBookmarks.map((item) => {
-                const isPinned = pinnedIds.includes(item.id);
+                const isPinned = pinnedIdSet.has(item.id);
                 return (
                   <div
                     key={item.id}
@@ -2309,7 +2491,7 @@ export default function SidePanelApp() {
               </div>
             ) : (
               frequentBookmarks.map(({ bookmark: item, count, lastVisitedAt }) => {
-                const isPinned = pinnedIds.includes(item.id);
+                const isPinned = pinnedIdSet.has(item.id);
                 return (
                   <div
                     key={item.id}
@@ -2769,7 +2951,7 @@ export default function SidePanelApp() {
                 }}
                 className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
-                {pinnedIds.includes(contextMenu.bookmark.id) ? (
+                {pinnedIdSet.has(contextMenu.bookmark.id) ? (
                   <>
                     <PinOff className="h-3.5 w-3.5 text-amber-500" />
                     <span>取消置顶</span>
@@ -3035,6 +3217,15 @@ export default function SidePanelApp() {
             </div>
           </form>
         </div>
+      )}
+
+      {tabSessionsOpen && (
+        <Suspense fallback={null}>
+          <TabSessionsDialog
+            windowId={currentWindowIdRef.current}
+            onClose={() => setTabSessionsOpen(false)}
+          />
+        </Suspense>
       )}
 
       <SidebarSettingsModal

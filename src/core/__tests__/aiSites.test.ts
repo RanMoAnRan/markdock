@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AI_IDLE_HIBERNATE_MS,
+  AI_MAX_CONCURRENT_LOADED,
   DEFAULT_AI_SITES,
   addCustomAiSite,
   deleteAiSite,
+  findIdleAiSiteIds,
   getAiBadgeText,
   mergeStoredAiSites,
   normalizeAiUrl,
@@ -12,6 +15,7 @@ import {
   resolveActiveDockTarget,
   resolvePreferredAiSiteId,
   toggleAiSite,
+  touchLoadedAiSite,
   updateAiSite,
 } from '../aiSites';
 import type { AiSite } from '../../types/ai';
@@ -232,5 +236,62 @@ describe('resolveActiveDockTarget & pruneLoadedAiIds', () => {
     expect(resolvePreferredAiSiteId(null, DEFAULT_AI_SITES)).toBe('chatgpt');
     const allDisabled = DEFAULT_AI_SITES.map((s) => ({ ...s, enabled: false }));
     expect(resolvePreferredAiSiteId('chatgpt', allDisabled)).toBeNull();
+  });
+});
+
+describe('touchLoadedAiSite & findIdleAiSiteIds', () => {
+  it('appends new site, refreshes recency order, and evicts oldest beyond maxLoaded', () => {
+    expect(AI_MAX_CONCURRENT_LOADED).toBe(3);
+
+    const s1 = touchLoadedAiSite([], 'chatgpt');
+    expect(s1).toEqual({ loadedIds: ['chatgpt'], evictedIds: [] });
+
+    const s2 = touchLoadedAiSite(s1.loadedIds, 'claude');
+    const s3 = touchLoadedAiSite(s2.loadedIds, 'gemini');
+    expect(s3).toEqual({
+      loadedIds: ['chatgpt', 'claude', 'gemini'],
+      evictedIds: [],
+    });
+
+    // Touching an already loaded site refreshes its recency without eviction
+    const refreshed = touchLoadedAiSite(s3.loadedIds, 'chatgpt');
+    expect(refreshed).toEqual({
+      loadedIds: ['claude', 'gemini', 'chatgpt'],
+      evictedIds: [],
+    });
+
+    // Adding a 4th evicts the least-recently-used ('claude')
+    const evicted = touchLoadedAiSite(refreshed.loadedIds, 'deepseek');
+    expect(evicted).toEqual({
+      loadedIds: ['gemini', 'chatgpt', 'deepseek'],
+      evictedIds: ['claude'],
+    });
+
+    // Never evicts the newly touched site even if maxLoaded < 1
+    expect(touchLoadedAiSite(['chatgpt', 'claude'], 'gemini', 0)).toEqual({
+      loadedIds: ['gemini'],
+      evictedIds: ['chatgpt', 'claude'],
+    });
+  });
+
+  it('finds background loaded sites idle for at least idleMs without evicting active site', () => {
+    expect(AI_IDLE_HIBERNATE_MS).toBe(20 * 60 * 1000);
+    const now = 60 * 60 * 1000;
+    const loaded = ['chatgpt', 'claude', 'gemini', 'deepseek'];
+    const lastActiveAt: Record<string, number> = {
+      chatgpt: now - 25 * 60 * 1000, // active -> must NOT evict
+      claude: now - 20 * 60 * 1000, // exact threshold -> evict
+      gemini: now - 19 * 60 * 1000, // below threshold -> keep
+      // deepseek has no timestamp -> keep
+    };
+
+    expect(findIdleAiSiteIds(loaded, 'chatgpt', lastActiveAt, now)).toEqual([
+      'claude',
+    ]);
+    // When viewing bookmarks (activeSiteId = null), chatgpt is also eligible
+    expect(findIdleAiSiteIds(loaded, null, lastActiveAt, now)).toEqual([
+      'chatgpt',
+      'claude',
+    ]);
   });
 });

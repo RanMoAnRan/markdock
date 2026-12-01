@@ -298,9 +298,51 @@ export function resolveActiveDockTarget(
   return existsAndEnabled ? target : 'bookmarks';
 }
 
+export const AI_MAX_CONCURRENT_LOADED = 3;
+export const AI_IDLE_HIBERNATE_MS = 20 * 60 * 1000;
+
 export function pruneLoadedAiIds(loadedIds: string[], sites: AiSite[]): string[] {
   const enabledIds = new Set(sites.filter((s) => s.enabled).map((s) => s.id));
   return loadedIds.filter((id) => enabledIds.has(id));
+}
+
+export function touchLoadedAiSite(
+  loadedIds: string[],
+  siteId: string,
+  maxLoaded = AI_MAX_CONCURRENT_LOADED,
+): { loadedIds: string[]; evictedIds: string[] } {
+  const cap = Math.max(1, Math.floor(maxLoaded));
+  const next = loadedIds.filter((id) => id !== siteId);
+  next.push(siteId);
+
+  const evictedIds: string[] = [];
+  while (next.length > cap) {
+    const oldest = next.shift();
+    if (oldest !== undefined) {
+      evictedIds.push(oldest);
+    }
+  }
+
+  return { loadedIds: next, evictedIds };
+}
+
+export function findIdleAiSiteIds(
+  loadedIds: string[],
+  activeSiteId: string | null,
+  lastActiveAt: Record<string, number>,
+  now: number,
+  idleMs = AI_IDLE_HIBERNATE_MS,
+): string[] {
+  const threshold = Math.max(0, idleMs);
+  const idle: string[] = [];
+  for (const id of loadedIds) {
+    if (id === activeSiteId) continue;
+    const last = lastActiveAt[id];
+    if (typeof last === 'number' && now - last >= threshold) {
+      idle.push(id);
+    }
+  }
+  return idle;
 }
 
 export function resolvePreferredAiSiteId(

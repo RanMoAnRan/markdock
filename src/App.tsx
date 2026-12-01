@@ -320,13 +320,20 @@ export default function App() {
 
       let checked = 0;
       let lastPersistedAtCount = 0;
+      let lastPersistedAtTime = Date.now();
       const flushProgress = () => {
         scanFlushTimerRef.current = null;
         if (scanRunIdRef.current !== runId) return;
         setScanChecked(checked);
-        const shouldCheckpoint = checked - lastPersistedAtCount >= 25;
+        const now = Date.now();
+        const deltaCount = checked - lastPersistedAtCount;
+        const deltaTime = now - lastPersistedAtTime;
+        const shouldCheckpoint =
+          (deltaCount >= 50 && deltaTime >= 3000) ||
+          (deltaCount > 0 && deltaTime >= 10_000);
         if (shouldCheckpoint) {
           lastPersistedAtCount = checked;
+          lastPersistedAtTime = now;
         }
         handleResultsChange([...map.values()], shouldCheckpoint);
       };

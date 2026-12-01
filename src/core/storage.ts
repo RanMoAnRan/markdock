@@ -6,8 +6,20 @@ import type {
   VisitStatsMap,
   WhitelistEntry,
 } from '../types/bookmark';
+import type {
+  ApiHistoryEntry,
+  SavedApiRequest,
+  TotpAccount,
+} from '../types/toolbox';
 import { mergeStoredAiSites } from './aiSites';
 import { DEFAULT_SCAN_SETTINGS } from './checker';
+
+export const TOOLBOX_STORAGE_KEYS = {
+  activeTool: 'bcp_toolbox_active_tool',
+  totpAccounts: 'bcp_toolbox_totp_accounts',
+  apiSaved: 'bcp_toolbox_api_saved',
+  apiHistory: 'bcp_toolbox_api_history',
+} as const;
 
 const KEYS = {
   settings: 'bcp_settings',
@@ -25,7 +37,12 @@ const KEYS = {
   activeDockId: 'bcp_active_dock_id',
   lastAiId: 'bcp_last_ai_id',
   dockPosition: 'bcp_dock_position',
+  ...TOOLBOX_STORAGE_KEYS,
 } as const;
+
+const MAX_API_SAVED_REQUESTS = 200;
+const MAX_API_HISTORY_ENTRIES = 50;
+const MAX_API_HISTORY_BODY_BYTES = 64 * 1024;
 
 export type SidebarTheme = 'system' | 'light' | 'dark';
 export type DockPosition = 'auto' | 'left' | 'right';
@@ -41,7 +58,7 @@ export function resolveEffectiveDockPosition(
   return browserSide === 'left' ? 'left' : 'right';
 }
 
-async function storageGet<T>(key: string, fallback: T): Promise<T> {
+export async function storageGet<T>(key: string, fallback: T): Promise<T> {
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
     const res = await chrome.storage.local.get(key);
     return (res[key] as T | undefined) ?? fallback;
@@ -54,7 +71,7 @@ async function storageGet<T>(key: string, fallback: T): Promise<T> {
   }
 }
 
-async function storageSet<T>(key: string, value: T): Promise<void> {
+export async function storageSet<T>(key: string, value: T): Promise<void> {
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
     await chrome.storage.local.set({ [key]: value });
     return;
@@ -246,4 +263,88 @@ export async function loadDockPosition(): Promise<DockPosition> {
 
 export async function saveDockPosition(position: DockPosition): Promise<void> {
   await storageSet<DockPosition>(KEYS.dockPosition, position);
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function stripTrailingLoneSurrogate(text: string): string {
+  if (text.length === 0) return text;
+  const lastCode = text.charCodeAt(text.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    return text.slice(0, -1);
+  }
+  return text;
+}
+
+function truncateToUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = stripTrailingLoneSurrogate(text.slice(0, mid));
+    if (utf8ByteLength(candidate) <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return stripTrailingLoneSurrogate(text.slice(0, low));
+}
+
+export async function loadToolboxActiveTool(): Promise<string> {
+  const raw = await storageGet<string>(KEYS.activeTool, 'json');
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : 'json';
+}
+
+export async function saveToolboxActiveTool(toolId: string): Promise<void> {
+  const trimmed = toolId.trim();
+  await storageSet(KEYS.activeTool, trimmed || 'json');
+}
+
+export async function loadTotpAccounts(): Promise<TotpAccount[]> {
+  const raw = await storageGet<unknown>(KEYS.totpAccounts, []);
+  return Array.isArray(raw) ? (raw as TotpAccount[]) : [];
+}
+
+export async function saveTotpAccounts(accounts: TotpAccount[]): Promise<void> {
+  await storageSet(KEYS.totpAccounts, accounts);
+}
+
+export async function loadApiSavedRequests(): Promise<SavedApiRequest[]> {
+  const raw = await storageGet<unknown>(KEYS.apiSaved, []);
+  return Array.isArray(raw) ? (raw as SavedApiRequest[]) : [];
+}
+
+export async function saveApiSavedRequests(
+  items: SavedApiRequest[],
+): Promise<void> {
+  await storageSet(KEYS.apiSaved, items.slice(0, MAX_API_SAVED_REQUESTS));
+}
+
+export async function loadApiHistory(): Promise<ApiHistoryEntry[]> {
+  const raw = await storageGet<unknown>(KEYS.apiHistory, []);
+  return Array.isArray(raw) ? (raw as ApiHistoryEntry[]) : [];
+}
+
+export async function saveApiHistory(items: ApiHistoryEntry[]): Promise<void> {
+  const sanitized = items.slice(0, MAX_API_HISTORY_ENTRIES).map((entry) => {
+    if (utf8ByteLength(entry.request.bodyText) <= MAX_API_HISTORY_BODY_BYTES) {
+      return entry;
+    }
+    return {
+      ...entry,
+      request: {
+        ...entry.request,
+        bodyText: truncateToUtf8Bytes(
+          entry.request.bodyText,
+          MAX_API_HISTORY_BODY_BYTES,
+        ),
+      },
+    };
+  });
+  await storageSet(KEYS.apiHistory, sanitized);
 }
