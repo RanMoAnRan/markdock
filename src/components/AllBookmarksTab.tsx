@@ -3,6 +3,7 @@ import {
   Bookmark,
   Check,
   ExternalLink,
+  FolderInput,
   LocateFixed,
   Pencil,
   Search,
@@ -17,7 +18,11 @@ import type {
   FolderNode,
   WhitelistEntry,
 } from '../types/bookmark';
-import { filterBookmarksByFolder, updateBookmark } from '../core/bookmarks';
+import {
+  filterBookmarksByFolder,
+  moveBookmarkItem,
+  updateBookmark,
+} from '../core/bookmarks';
 import { locateNodeInSidebar } from '../core/locate';
 import { isWhitelisted } from '../core/whitelist';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -69,6 +74,15 @@ export function AllBookmarksTab({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editUrl, setEditUrl] = useState('');
+  const [editParentId, setEditParentId] = useState('');
+  const [batchTargetFolderId, setBatchTargetFolderId] = useState(
+    () => folders[0]?.id ?? '',
+  );
+  const [batchMoving, setBatchMoving] = useState(false);
+
+  const effectiveBatchFolderId = folders.some((f) => f.id === batchTargetFolderId)
+    ? batchTargetFolderId
+    : (folders[0]?.id ?? '');
 
   const [confirmState, setConfirmState] = useState<{
     open: boolean;
@@ -147,13 +161,43 @@ export function AllBookmarksTab({
       onNotify('链接不能为空', 'error');
       return;
     }
-    await updateBookmark(bookmark.id, {
-      title: nextTitle || nextUrl,
-      url: nextUrl,
-    });
-    setEditingId(null);
-    await onBookmarksUpdated();
-    onNotify('书签已更新', 'success');
+    try {
+      await updateBookmark(bookmark.id, {
+        title: nextTitle || nextUrl,
+        url: nextUrl,
+      });
+      if (editParentId && editParentId !== bookmark.parentId) {
+        await moveBookmarkItem(bookmark.id, editParentId);
+      }
+      setEditingId(null);
+      await onBookmarksUpdated();
+      onNotify('书签已更新', 'success');
+    } catch {
+      onNotify('保存书签失败，请重试', 'error');
+    }
+  };
+
+  const handleBatchMove = async () => {
+    if (selectedIds.size === 0 || !effectiveBatchFolderId || batchMoving) return;
+    const targets = filteredBookmarks.filter((b) => selectedIds.has(b.id));
+    const toMove = targets.filter((b) => b.parentId !== effectiveBatchFolderId);
+    if (toMove.length === 0) {
+      onNotify('所选书签已在目标目录中', 'info');
+      return;
+    }
+    setBatchMoving(true);
+    try {
+      for (const bookmark of toMove) {
+        await moveBookmarkItem(bookmark.id, effectiveBatchFolderId);
+      }
+      setSelectedIds(new Set());
+      await onBookmarksUpdated();
+      onNotify(`已移动 ${toMove.length} 条书签到目标目录`, 'success');
+    } catch {
+      onNotify('移动书签失败，请重试', 'error');
+    } finally {
+      setBatchMoving(false);
+    }
   };
 
   const handleDeleteSelected = () => {
@@ -224,15 +268,46 @@ export function AllBookmarksTab({
           </select>
         </div>
 
-        <button
-          type="button"
-          disabled={selectedIds.size === 0}
-          onClick={handleDeleteSelected}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-          <span>删除选中 ({selectedIds.size})</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <select
+              aria-label="选择批量移动目标目录"
+              value={effectiveBatchFolderId}
+              disabled={selectedIds.size === 0 || folders.length === 0 || batchMoving}
+              onChange={(e) => setBatchTargetFolderId(e.target.value)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-2 text-xs text-slate-700 dark:text-slate-200 focus:border-blue-500 focus:outline-none disabled:opacity-40 disabled:cursor-not-allowed max-w-[180px]"
+            >
+              {folders.map((folder) => (
+                <option key={folder.id} value={folder.id}>
+                  {folder.path.join(' / ')}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={
+                selectedIds.size === 0 || !effectiveBatchFolderId || batchMoving
+              }
+              onClick={() => void handleBatchMove()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <FolderInput className="h-3.5 w-3.5" />
+              <span>
+                {batchMoving ? '移动中...' : `移动选中 (${selectedIds.size})`}
+              </span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={selectedIds.size === 0 || batchMoving}
+            onClick={handleDeleteSelected}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>删除选中 ({selectedIds.size})</span>
+          </button>
+        </div>
       </div>
 
       {/* Bookmarks Table */}
@@ -289,17 +364,41 @@ export function AllBookmarksTab({
                       </td>
                       <td className="px-4 py-3.5">
                         {isEditing ? (
-                          <input
-                            type="text"
-                            value={editTitle}
-                            onChange={(e) => setEditTitle(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') handleSaveEdit(bookmark);
-                              if (e.key === 'Escape') setEditingId(null);
-                            }}
-                            placeholder="书签标题"
-                            className="w-full rounded-md border border-blue-400 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                          />
+                          <div className="space-y-1.5">
+                            <input
+                              type="text"
+                              value={editTitle}
+                              onChange={(e) => setEditTitle(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') handleSaveEdit(bookmark);
+                                if (e.key === 'Escape') setEditingId(null);
+                              }}
+                              placeholder="书签标题"
+                              className="w-full rounded-md border border-blue-400 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                            />
+                            <select
+                              aria-label="选择所属目录"
+                              value={editParentId}
+                              onChange={(e) => setEditParentId(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleSaveEdit(bookmark);
+                                }
+                                if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setEditingId(null);
+                                }
+                              }}
+                              className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-xs text-slate-700 dark:text-slate-200 focus:border-blue-500 focus:outline-none"
+                            >
+                              {folders.map((folder) => (
+                                <option key={folder.id} value={folder.id}>
+                                  {folder.path.join(' / ')}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
                         ) : (
                           <>
                             <div
@@ -406,9 +505,10 @@ export function AllBookmarksTab({
                               setEditingId(bookmark.id);
                               setEditTitle(bookmark.title);
                               setEditUrl(bookmark.url);
+                              setEditParentId(bookmark.parentId);
                             }}
                             className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
-                            title="编辑标题和链接"
+                            title="编辑书签"
                           >
                             <Pencil className="h-3.5 w-3.5" />
                           </button>

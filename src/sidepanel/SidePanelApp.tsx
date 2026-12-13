@@ -9,35 +9,28 @@ import {
   useState,
 } from 'react';
 import {
-  AlertTriangle,
-  AppWindow,
   ArrowUp,
   Bookmark,
   BookmarkPlus,
+  CalendarCheck,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   Clock,
-  Copy,
-  EyeOff,
-  ExternalLink,
   Flame,
   Folder,
   FolderOpen,
   FolderPlus,
   FolderTree,
   Layers,
-  LocateFixed,
   PanelLeftOpen,
   PanelRightOpen,
   Pencil,
   Pin,
   PinOff,
-  Power,
   Radar,
   RotateCcw,
-  RotateCw,
   Search,
   Settings,
   Trash2,
@@ -74,7 +67,7 @@ import {
   filterBookmarksByFolder,
   flattenBookmarkTree,
   getAncestorFolderIds,
-  getFaviconUrl,
+  isDescendantNode,
   loadBookmarkTree,
   moveBookmarkItem,
   reorderIdList,
@@ -87,7 +80,8 @@ import {
   safeDeleteBookmarks,
   safeDeleteFolderTree,
 } from '../core/recycleBin';
-import { highlightSegments, searchBookmarks } from '../core/search';
+import { searchBookmarks } from '../core/search';
+import { TODO_PAGE } from '../core/todos';
 import {
   consumePendingLocateFolder,
   loadActiveDockId,
@@ -126,122 +120,32 @@ import { AiManagerModal } from '../components/AiManagerModal';
 import { AiWorkspace } from '../components/AiWorkspace';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DockRail } from '../components/DockRail';
-import { FolderTreePicker } from '../components/FolderTreePicker';
 import { SidebarSettingsModal } from '../components/SidebarSettingsModal';
+import { BookmarkContextMenu } from './BookmarkContextMenu';
+import {
+  FrequentBookmarksView,
+  RecentBookmarksView,
+  SearchResultsView,
+} from './BookmarkListViews';
+import { BookmarkModal } from './BookmarkModal';
+import { SiteFavicon } from './SiteFavicon';
+import type { ContextMenuState, ModalState, SidebarView } from './types';
 
 const TabSessionsDialog = lazy(() => import('./TabSessionsDialog'));
 
-type SidebarView = 'tree' | 'recent' | 'frequent';
-
-function formatRelativeTime(timestamp?: number): string {
-  if (!timestamp) return '';
-  const diffMs = Math.max(0, Date.now() - timestamp);
-  const minutes = Math.floor(diffMs / 60_000);
-  if (minutes < 1) return '刚刚';
-  if (minutes < 60) return `${minutes}分钟前`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}小时前`;
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}天前`;
-  const d = new Date(timestamp);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-    d.getDate(),
-  ).padStart(2, '0')}`;
-}
-
-type ModalState =
-  | null
-  | {
-      mode: 'add_bookmark';
-      title: string;
-      url: string;
-      parentId: string;
+function findFolderNodeById(
+  nodes: chrome.bookmarks.BookmarkTreeNode[],
+  id: string,
+): chrome.bookmarks.BookmarkTreeNode | null {
+  for (const node of nodes) {
+    if (typeof node.url === 'string') continue;
+    if (node.id === id) return node;
+    if (node.children) {
+      const found = findFolderNodeById(node.children, id);
+      if (found) return found;
     }
-  | {
-      mode: 'edit_bookmark';
-      id: string;
-      title: string;
-      url: string;
-    }
-  | {
-      mode: 'add_folder';
-      parentId: string;
-      title: string;
-    }
-  | {
-      mode: 'rename_folder';
-      id: string;
-      title: string;
-    }
-  | {
-      mode: 'add_ai_site';
-      title: string;
-      url: string;
-    };
-
-type ContextMenuState =
-  | null
-  | {
-      kind: 'bookmark';
-      x: number;
-      y: number;
-      bookmark: BookmarkItem;
-    }
-  | {
-      kind: 'folder';
-      x: number;
-      y: number;
-      node: chrome.bookmarks.BookmarkTreeNode;
-      isProtectedRoot: boolean;
-    }
-  | {
-      kind: 'ai_site';
-      x: number;
-      y: number;
-      site: AiSite;
-    };
-
-function HighlightText({ text, query }: { text: string; query: string }) {
-  const segments = highlightSegments(text, query);
-  return (
-    <>
-      {segments.map((seg, idx) =>
-        seg.match ? (
-          <mark
-            key={idx}
-            className="rounded-xs bg-amber-200/80 dark:bg-amber-500/35 px-0.5 text-slate-900 dark:text-amber-100 font-semibold"
-          >
-            {seg.text}
-          </mark>
-        ) : (
-          <span key={idx}>{seg.text}</span>
-        ),
-      )}
-    </>
-  );
-}
-
-function SiteFavicon({ url, sizePx }: { url: string; sizePx: number }) {
-  const [failed, setFailed] = useState(false);
-  const src = getFaviconUrl(url, 32);
-
-  if (!src || failed) {
-    return (
-      <Bookmark
-        style={{ width: sizePx, height: sizePx }}
-        className="shrink-0 text-slate-400"
-      />
-    );
   }
-  return (
-    <img
-      src={src}
-      alt=""
-      style={{ width: sizePx, height: sizePx }}
-      className="shrink-0 rounded-xs"
-      onError={() => setFailed(true)}
-    />
-  );
+  return null;
 }
 
 function collectSubfolderIds(node: chrome.bookmarks.BookmarkTreeNode): string[] {
@@ -304,6 +208,8 @@ export default function SidePanelApp() {
     position: DropPosition;
   } | null>(null);
   const [modal, setModal] = useState<ModalState>(null);
+  const [modalSubmitting, setModalSubmitting] = useState(false);
+  const modalSubmittingRef = useRef(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
   const contextMenuOpenRef = useRef(false);
   contextMenuOpenRef.current = contextMenu !== null;
@@ -348,6 +254,15 @@ export default function SidePanelApp() {
   const [aiManagerOpen, setAiManagerOpen] = useState(false);
   const aiManagerOpenRef = useRef<boolean>(aiManagerOpen);
   aiManagerOpenRef.current = aiManagerOpen;
+  const isBookmarksActive =
+    activeDockId === 'bookmarks' &&
+    !aiManagerOpen &&
+    !settingsOpen &&
+    !tabSessionsOpen;
+  const isBookmarksActiveRef = useRef(isBookmarksActive);
+  isBookmarksActiveRef.current = isBookmarksActive;
+  const modalOpenRef = useRef(false);
+  modalOpenRef.current = modal !== null;
   const aiLastActiveAtRef = useRef<Record<string, number>>({});
   const prevActiveAiIdRef = useRef<string | null>(null);
   const dragOverCacheRef = useRef<{
@@ -722,22 +637,20 @@ export default function SidePanelApp() {
 
   // Auto-focus search on window focus, visibility change, and shortcut message
   useEffect(() => {
-    const isBookmarksActive =
-      activeDockId === 'bookmarks' && !aiManagerOpen && !settingsOpen && !tabSessionsOpen;
     const onFocus = () => {
-      if (isBookmarksActive) focusSearch();
+      if (isBookmarksActiveRef.current) focusSearch();
     };
     const onVisibility = () => {
-      if (document.visibilityState === 'visible' && isBookmarksActive) {
+      if (document.visibilityState === 'visible' && isBookmarksActiveRef.current) {
         focusSearch();
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && contextMenu) {
+      if (e.key === 'Escape' && contextMenuOpenRef.current) {
         setContextMenu(null);
         return;
       }
-      if (!isBookmarksActive) return;
+      if (!isBookmarksActiveRef.current) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         focusSearch();
@@ -745,7 +658,7 @@ export default function SidePanelApp() {
         e.key === '/' &&
         document.activeElement?.tagName !== 'INPUT' &&
         document.activeElement?.tagName !== 'TEXTAREA' &&
-        !modal
+        !modalOpenRef.current
       ) {
         e.preventDefault();
         focusSearch();
@@ -866,7 +779,7 @@ export default function SidePanelApp() {
       window.removeEventListener('contextmenu', onWindowContextMenu, true);
       chrome.runtime?.onMessage?.removeListener(onMessage);
     };
-  }, [activateLoadedAiSite, focusSearch, locateNode, modal, contextMenu, activeDockId, aiManagerOpen, settingsOpen, tabSessionsOpen]);
+  }, [activateLoadedAiSite, focusSearch, locateNode]);
 
   // Live sync with browser bookmark events (80ms debounce to coalesce batch operations)
   useEffect(() => {
@@ -1104,6 +1017,21 @@ export default function SidePanelApp() {
       ? 'edge://extensions/shortcuts'
       : 'chrome://extensions/shortcuts';
     await chrome.tabs.create({ url });
+  };
+
+  const handleOpenTodos = async () => {
+    if (!globalThis.chrome?.tabs || !chrome.runtime?.getURL) {
+      window.open(`/${TODO_PAGE}`, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    const url = chrome.runtime.getURL(TODO_PAGE);
+    const tabs = await chrome.tabs.query({ currentWindow: true });
+    const existing = tabs.find((tab) => (tab.pendingUrl ?? tab.url) === url);
+    if (existing?.id !== undefined) {
+      await chrome.tabs.update(existing.id, { active: true });
+    } else {
+      await chrome.tabs.create({ url });
+    }
   };
 
   const handleOpenAppearanceSettings = async () => {
@@ -1432,61 +1360,145 @@ export default function SidePanelApp() {
     }
   };
 
-  const handleSubmitModal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!modal) return;
+  const openEditBookmarkModal = (bookmark: BookmarkItem) => {
+    setModal({
+      mode: 'edit_bookmark',
+      id: bookmark.id,
+      title: bookmark.title,
+      url: bookmark.url,
+      parentId: bookmark.parentId,
+      initialParentId: bookmark.parentId,
+    });
+  };
 
-    if (modal.mode === 'add_bookmark') {
-      if (!modal.url.trim()) return;
-      await createBookmarkItem({
-        parentId: modal.parentId,
-        title: modal.title.trim() || modal.url.trim(),
-        url: modal.url.trim(),
-      });
-      showToast('已收藏书签');
-    } else if (modal.mode === 'edit_bookmark') {
-      if (!modal.url.trim()) return;
-      await updateBookmark(modal.id, {
-        title: modal.title.trim() || modal.url.trim(),
-        url: modal.url.trim(),
-      });
-      showToast('书签已更新');
-    } else if (modal.mode === 'add_folder') {
-      if (!modal.title.trim()) return;
-      await createBookmarkItem({
-        parentId: modal.parentId,
-        title: modal.title.trim(),
-      });
-      setExpandedIds((prev) => {
-        const next = new Set(prev);
-        next.add(modal.parentId);
+  const openEditFolderModal = (node: chrome.bookmarks.BookmarkTreeNode) => {
+    const parentId = node.parentId ?? '1';
+    setModal({
+      mode: 'edit_folder',
+      id: node.id,
+      title: node.title,
+      parentId,
+      initialParentId: parentId,
+    });
+  };
+
+  const editFolderDisabledIds = useMemo(() => {
+    if (modal?.mode !== 'edit_folder') return undefined;
+    const target = findFolderNodeById(roots, modal.id);
+    return new Set(target ? collectSubfolderIds(target) : [modal.id]);
+  }, [modal, roots]);
+
+  const expandFolderAndAncestors = (folderId: string) => {
+    const ancestors = getAncestorFolderIds(roots, folderId);
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const id of [...ancestors, folderId]) {
+        if (!next.has(id)) {
+          next.add(id);
+          changed = true;
+        }
+      }
+      if (changed) {
         void saveExpandedFolders([...next]);
         return next;
-      });
+      }
+      return prev;
+    });
+  };
+
+  const handleCreateSubfolderInPicker = async (
+    parentId: string,
+    title: string,
+  ): Promise<string | null> => {
+    try {
+      const created = await createBookmarkItem({ parentId, title });
+      if (!created) return null;
+      expandFolderAndAncestors(parentId);
+      await refreshTree();
       showToast('已新建文件夹');
-    } else if (modal.mode === 'rename_folder') {
-      if (!modal.title.trim()) return;
-      await updateBookmark(modal.id, { title: modal.title.trim() });
-      showToast('文件夹已重命名');
-    } else if (modal.mode === 'add_ai_site') {
-      const res = addCustomAiSite(aiSites, {
-        name: modal.title,
-        url: modal.url,
-      });
-      if ('error' in res) {
-        showToast(res.error);
+      return created.id;
+    } catch (err) {
+      console.error('[MarkDock] Create subfolder failed:', err);
+      showToast('新建文件夹失败，请重试');
+      return null;
+    }
+  };
+
+  const handleSubmitModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!modal || modalSubmittingRef.current) return;
+
+    modalSubmittingRef.current = true;
+    setModalSubmitting(true);
+    try {
+      if (modal.mode === 'add_bookmark') {
+        if (!modal.url.trim()) return;
+        await createBookmarkItem({
+          parentId: modal.parentId,
+          title: modal.title.trim() || modal.url.trim(),
+          url: modal.url.trim(),
+        });
+        expandFolderAndAncestors(modal.parentId);
+        showToast('已收藏书签');
+      } else if (modal.mode === 'edit_bookmark') {
+        if (!modal.url.trim()) return;
+        await updateBookmark(modal.id, {
+          title: modal.title.trim() || modal.url.trim(),
+          url: modal.url.trim(),
+        });
+        if (modal.parentId && modal.parentId !== modal.initialParentId) {
+          await moveBookmarkItem(modal.id, modal.parentId);
+          expandFolderAndAncestors(modal.parentId);
+        }
+        showToast('书签已更新');
+      } else if (modal.mode === 'add_folder') {
+        if (!modal.title.trim()) return;
+        await createBookmarkItem({
+          parentId: modal.parentId,
+          title: modal.title.trim(),
+        });
+        expandFolderAndAncestors(modal.parentId);
+        showToast('已新建文件夹');
+      } else if (modal.mode === 'edit_folder') {
+        if (!modal.title.trim()) return;
+        await updateBookmark(modal.id, { title: modal.title.trim() });
+        if (
+          modal.parentId &&
+          modal.parentId !== modal.initialParentId &&
+          modal.parentId !== modal.id &&
+          !isDescendantNode(roots, modal.id, modal.parentId)
+        ) {
+          await moveBookmarkItem(modal.id, modal.parentId);
+          expandFolderAndAncestors(modal.parentId);
+        }
+        showToast('文件夹已更新');
+      } else if (modal.mode === 'add_ai_site') {
+        const res = addCustomAiSite(aiSites, {
+          name: modal.title,
+          url: modal.url,
+        });
+        if ('error' in res) {
+          showToast(res.error);
+          return;
+        }
+        applyAiSitesUpdate(res.sites);
+        handleSetDockCollapsed(false);
+        handleSelectDockTarget(res.created.id);
+        setModal(null);
+        showToast(`已将「${res.created.name}」添加到 AI 侧栏`);
         return;
       }
-      applyAiSitesUpdate(res.sites);
-      handleSetDockCollapsed(false);
-      handleSelectDockTarget(res.created.id);
-      setModal(null);
-      showToast(`已将「${res.created.name}」添加到 AI 侧栏`);
-      return;
-    }
 
-    setModal(null);
-    await refreshTree();
+      setModal(null);
+      await refreshTree();
+    } catch (err) {
+      console.error('[MarkDock] Modal submit failed:', err);
+      showToast('操作失败，请重试');
+    } finally {
+      modalSubmittingRef.current = false;
+      setModalSubmitting(false);
+    }
   };
 
   const iconSize = Math.max(14, Math.round(fontSize * 1.12));
@@ -1618,14 +1630,7 @@ export default function SidePanelApp() {
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  setModal({
-                    mode: 'edit_bookmark',
-                    id: item.id,
-                    title: item.title,
-                    url: item.url,
-                  })
-                }
+                onClick={() => openEditBookmarkModal(item)}
                 className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-slate-700 dark:hover:text-slate-200"
                 title="编辑"
               >
@@ -1785,15 +1790,9 @@ export default function SidePanelApp() {
               {!isProtectedRoot && (
                 <button
                   type="button"
-                  onClick={() =>
-                    setModal({
-                      mode: 'rename_folder',
-                      id: node.id,
-                      title: node.title,
-                    })
-                  }
+                  onClick={() => openEditFolderModal(node)}
                   className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-slate-700 dark:hover:text-slate-200"
-                  title="重命名文件夹"
+                  title="编辑文件夹"
                 >
                   <Pencil className="h-3.5 w-3.5" />
                 </button>
@@ -2185,12 +2184,21 @@ export default function SidePanelApp() {
             </button>
           )}
         </div>
-        <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-400 dark:text-slate-500 px-0.5">
-          <span>↑↓ 选择 · Enter 打开 · 中键后台开 · 右键更多</span>
+        <div className="mt-1.5 flex items-center gap-2 text-[10px] text-slate-400 dark:text-slate-500 px-0.5">
+          <span className="min-w-0 flex-1 truncate" title="↑↓ 选择 · Enter 打开 · 中键后台开 · 右键更多">↑↓ 选择 · Enter 打开 · 中键后台开 · 右键更多</span>
+          <button
+            type="button"
+            onClick={() => void handleOpenTodos()}
+            className="inline-flex shrink-0 items-center gap-0.5 text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+            title="管理待办和提醒日期"
+          >
+            <CalendarCheck className="h-3 w-3" />
+            待办
+          </button>
           <button
             type="button"
             onClick={handleOpenShortcutsPage}
-            className="text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+            className="shrink-0 text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
           >
             改快捷键
           </button>
@@ -2245,355 +2253,65 @@ export default function SidePanelApp() {
         }}
       >
         {query.trim() ? (
-          /* Instant Search Results */
-          <div className="space-y-1">
-            {searchResults.length === 0 ? (
-              <div className="py-12 text-center text-xs text-slate-400">
-                {isSearchPending ? '正在搜索…' : `未找到匹配 “${query}” 的书签`}
-              </div>
-            ) : (
-              searchResults.map((item, idx) => {
-                const isActive = idx === activeIndex;
-                const isPinned = pinnedIdSet.has(item.id);
-                return (
-                  <div
-                    key={item.id}
-                    ref={isActive ? activeItemRef : null}
-                    onMouseEnter={() => setActiveIndex(idx)}
-                    onMouseDown={handleMiddleMouseDown}
-                    onAuxClick={(e) => handleBookmarkAuxClick(e, item.url, item.id)}
-                    onContextMenu={(e) =>
-                      openContextMenu(e, { kind: 'bookmark', bookmark: item })
-                    }
-                    onClick={(e) =>
-                      openUrl(
-                        item.url,
-                        e.metaKey || e.ctrlKey ? 'new_tab_bg' : 'current',
-                        item.id,
-                      )
-                    }
-                    className={`group flex items-start gap-2 rounded-xl px-2.5 py-2 cursor-pointer transition-colors ${
-                      isActive
-                        ? 'bg-blue-50 dark:bg-blue-950/60 ring-1 ring-blue-200 dark:ring-blue-800'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/70'
-                    }`}
-                  >
-                    <div className="mt-0.5">
-                      <SiteFavicon url={item.url} sizePx={iconSize} />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div
-                        style={{ fontSize: `${fontSize}px` }}
-                        className="font-medium text-slate-900 dark:text-slate-100 truncate"
-                      >
-                        <HighlightText text={item.title} query={deferredQuery} />
-                      </div>
-                      <div
-                        style={{ fontSize: `${subFontSize}px` }}
-                        className="mt-0.5 text-slate-500 dark:text-slate-400 truncate"
-                      >
-                        <HighlightText text={item.url} query={deferredQuery} />
-                      </div>
-                      <div
-                        style={{ fontSize: `${Math.max(10, subFontSize - 1)}px` }}
-                        className="mt-0.5 text-slate-400 dark:text-slate-500 truncate"
-                      >
-                        <HighlightText
-                          text={item.folderPath.join(' / ') || '根目录'}
-                          query={deferredQuery}
-                        />
-                      </div>
-                    </div>
-                    <div
-                      className="hidden group-hover:flex items-center gap-0.5 shrink-0"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => locateNode(item.id)}
-                        className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-blue-600 dark:hover:text-blue-400"
-                        title="在目录中定位"
-                      >
-                        <LocateFixed className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => togglePin(item.id)}
-                        className={`rounded p-1 hover:bg-white dark:hover:bg-slate-700 ${
-                          isPinned
-                            ? 'text-amber-500'
-                            : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
-                        }`}
-                        title={isPinned ? '取消置顶' : '置顶'}
-                      >
-                        {isPinned ? (
-                          <PinOff className="h-3.5 w-3.5" />
-                        ) : (
-                          <Pin className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setModal({
-                            mode: 'edit_bookmark',
-                            id: item.id,
-                            title: item.title,
-                            url: item.url,
-                          })
-                        }
-                        className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-slate-700 dark:hover:text-slate-200"
-                        title="编辑"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteBookmark(item)}
-                        className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-rose-600 dark:hover:text-rose-400"
-                        title="删除到回收站"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
+          <SearchResultsView
+            query={query}
+            deferredQuery={deferredQuery}
+            isSearchPending={isSearchPending}
+            searchResults={searchResults}
+            activeIndex={activeIndex}
+            activeItemRef={activeItemRef}
+            pinnedIdSet={pinnedIdSet}
+            fontSize={fontSize}
+            subFontSize={subFontSize}
+            iconSize={iconSize}
+            onActiveIndexChange={setActiveIndex}
+            onMiddleMouseDown={handleMiddleMouseDown}
+            onBookmarkAuxClick={handleBookmarkAuxClick}
+            onBookmarkContextMenu={(e, bookmark) =>
+              openContextMenu(e, { kind: 'bookmark', bookmark })
+            }
+            onOpenUrl={(url, target, id) => void openUrl(url, target, id)}
+            onLocate={(id) => locateNode(id)}
+            onTogglePin={(id) => void togglePin(id)}
+            onEdit={openEditBookmarkModal}
+            onDelete={(item) => void handleDeleteBookmark(item)}
+          />
         ) : activeView === 'recent' ? (
-          /* Recently Added Bookmarks View */
-          <div className="space-y-1">
-            <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
-              <span>最近添加（最新 {recentBookmarks.length} 条）</span>
-            </div>
-            {recentBookmarks.length === 0 ? (
-              <div className="py-12 text-center text-xs text-slate-400">
-                暂无书签记录
-              </div>
-            ) : (
-              recentBookmarks.map((item) => {
-                const isPinned = pinnedIdSet.has(item.id);
-                return (
-                  <div
-                    key={item.id}
-                    onMouseDown={handleMiddleMouseDown}
-                    onAuxClick={(e) => handleBookmarkAuxClick(e, item.url, item.id)}
-                    onContextMenu={(e) =>
-                      openContextMenu(e, { kind: 'bookmark', bookmark: item })
-                    }
-                    onClick={(e) =>
-                      openUrl(
-                        item.url,
-                        e.metaKey || e.ctrlKey ? 'new_tab_bg' : 'current',
-                        item.id,
-                      )
-                    }
-                    title={`${item.title}\n${item.url}`}
-                    className="group flex items-start gap-2 rounded-xl px-2.5 py-2 hover:bg-slate-100/90 dark:hover:bg-slate-800/80 cursor-pointer transition-colors"
-                  >
-                    <div className="mt-0.5">
-                      <SiteFavicon url={item.url} sizePx={iconSize} />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div
-                        style={{ fontSize: `${fontSize}px` }}
-                        className="font-medium text-slate-800 dark:text-slate-100 truncate"
-                      >
-                        {item.title}
-                      </div>
-                      <div
-                        style={{ fontSize: `${Math.max(10, subFontSize - 1)}px` }}
-                        className="mt-0.5 flex items-center gap-1.5 text-slate-400 dark:text-slate-500"
-                      >
-                        <span className="truncate">
-                          {item.folderPath.join(' / ') || '根目录'}
-                        </span>
-                        {item.dateAdded && (
-                          <span className="shrink-0 tabular-nums">
-                            · {formatRelativeTime(item.dateAdded)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <div
-                      className="hidden group-hover:flex items-center gap-0.5 shrink-0"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => locateNode(item.id)}
-                        className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-blue-600 dark:hover:text-blue-400"
-                        title="在目录中定位"
-                      >
-                        <LocateFixed className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => togglePin(item.id)}
-                        className={`rounded p-1 hover:bg-white dark:hover:bg-slate-700 ${
-                          isPinned
-                            ? 'text-amber-500'
-                            : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
-                        }`}
-                        title={isPinned ? '取消置顶' : '置顶'}
-                      >
-                        {isPinned ? (
-                          <PinOff className="h-3.5 w-3.5" />
-                        ) : (
-                          <Pin className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setModal({
-                            mode: 'edit_bookmark',
-                            id: item.id,
-                            title: item.title,
-                            url: item.url,
-                          })
-                        }
-                        className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-slate-700 dark:hover:text-slate-200"
-                        title="编辑"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteBookmark(item)}
-                        className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-rose-600 dark:hover:text-rose-400"
-                        title="删除到回收站"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
+          <RecentBookmarksView
+            recentBookmarks={recentBookmarks}
+            pinnedIdSet={pinnedIdSet}
+            fontSize={fontSize}
+            subFontSize={subFontSize}
+            iconSize={iconSize}
+            onMiddleMouseDown={handleMiddleMouseDown}
+            onBookmarkAuxClick={handleBookmarkAuxClick}
+            onBookmarkContextMenu={(e, bookmark) =>
+              openContextMenu(e, { kind: 'bookmark', bookmark })
+            }
+            onOpenUrl={(url, target, id) => void openUrl(url, target, id)}
+            onLocate={(id) => locateNode(id)}
+            onTogglePin={(id) => void togglePin(id)}
+            onEdit={openEditBookmarkModal}
+            onDelete={(item) => void handleDeleteBookmark(item)}
+          />
         ) : activeView === 'frequent' ? (
-          /* Frequently Visited Bookmarks View */
-          <div className="space-y-1">
-            <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
-              <span>常用书签（本地统计 {frequentBookmarks.length} 条）</span>
-            </div>
-            {frequentBookmarks.length === 0 ? (
-              <div className="py-12 px-4 text-center space-y-1.5">
-                <Flame className="mx-auto h-6 w-6 text-slate-300 dark:text-slate-700" />
-                <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  还没有访问记录
-                </div>
-                <div className="text-[11px] text-slate-400 dark:text-slate-500">
-                  在侧边栏点击或回车打开书签后，这里会自动按频次排序呈现
-                </div>
-              </div>
-            ) : (
-              frequentBookmarks.map(({ bookmark: item, count, lastVisitedAt }) => {
-                const isPinned = pinnedIdSet.has(item.id);
-                return (
-                  <div
-                    key={item.id}
-                    onMouseDown={handleMiddleMouseDown}
-                    onAuxClick={(e) => handleBookmarkAuxClick(e, item.url, item.id)}
-                    onContextMenu={(e) =>
-                      openContextMenu(e, { kind: 'bookmark', bookmark: item })
-                    }
-                    onClick={(e) =>
-                      openUrl(
-                        item.url,
-                        e.metaKey || e.ctrlKey ? 'new_tab_bg' : 'current',
-                        item.id,
-                      )
-                    }
-                    title={`${item.title}\n${item.url}`}
-                    className="group flex items-start gap-2 rounded-xl px-2.5 py-2 hover:bg-slate-100/90 dark:hover:bg-slate-800/80 cursor-pointer transition-colors"
-                  >
-                    <div className="mt-0.5">
-                      <SiteFavicon url={item.url} sizePx={iconSize} />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div
-                        style={{ fontSize: `${fontSize}px` }}
-                        className="font-medium text-slate-800 dark:text-slate-100 truncate"
-                      >
-                        {item.title}
-                      </div>
-                      <div
-                        style={{ fontSize: `${Math.max(10, subFontSize - 1)}px` }}
-                        className="mt-0.5 flex items-center gap-1.5 text-slate-400 dark:text-slate-500"
-                      >
-                        <span className="truncate">
-                          {item.folderPath.join(' / ') || '根目录'}
-                        </span>
-                        {lastVisitedAt > 0 && (
-                          <span className="shrink-0 tabular-nums">
-                            · {formatRelativeTime(lastVisitedAt)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <span className="mt-0.5 shrink-0 rounded-full bg-orange-50 dark:bg-orange-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-orange-600 dark:text-orange-400 tabular-nums group-hover:hidden">
-                      {count}次
-                    </span>
-                    <div
-                      className="hidden group-hover:flex items-center gap-0.5 shrink-0"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => locateNode(item.id)}
-                        className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-blue-600 dark:hover:text-blue-400"
-                        title="在目录中定位"
-                      >
-                        <LocateFixed className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => togglePin(item.id)}
-                        className={`rounded p-1 hover:bg-white dark:hover:bg-slate-700 ${
-                          isPinned
-                            ? 'text-amber-500'
-                            : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
-                        }`}
-                        title={isPinned ? '取消置顶' : '置顶'}
-                      >
-                        {isPinned ? (
-                          <PinOff className="h-3.5 w-3.5" />
-                        ) : (
-                          <Pin className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setModal({
-                            mode: 'edit_bookmark',
-                            id: item.id,
-                            title: item.title,
-                            url: item.url,
-                          })
-                        }
-                        className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-slate-700 dark:hover:text-slate-200"
-                        title="编辑"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteBookmark(item)}
-                        className="rounded p-1 text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-rose-600 dark:hover:text-rose-400"
-                        title="删除到回收站"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
+          <FrequentBookmarksView
+            frequentBookmarks={frequentBookmarks}
+            pinnedIdSet={pinnedIdSet}
+            fontSize={fontSize}
+            subFontSize={subFontSize}
+            iconSize={iconSize}
+            onMiddleMouseDown={handleMiddleMouseDown}
+            onBookmarkAuxClick={handleBookmarkAuxClick}
+            onBookmarkContextMenu={(e, bookmark) =>
+              openContextMenu(e, { kind: 'bookmark', bookmark })
+            }
+            onOpenUrl={(url, target, id) => void openUrl(url, target, id)}
+            onLocate={(id) => locateNode(id)}
+            onTogglePin={(id) => void togglePin(id)}
+            onEdit={openEditBookmarkModal}
+            onDelete={(item) => void handleDeleteBookmark(item)}
+          />
         ) : (
           /* Pinned + Full Folder Tree */
           <>
@@ -2778,445 +2496,60 @@ export default function SidePanelApp() {
         </div>
       </div>
 
-      {/* Custom Right-Click Context Menu (root-level so it works in both Bookmarks & AI views) */}
       {contextMenu && (
-        <div
-          ref={menuRef}
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          className="fixed z-50 w-52 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 py-1.5 shadow-xl text-xs text-slate-700 dark:text-slate-200"
-        >
-          {contextMenu.kind === 'ai_site' ? (
-            <>
-              <div className="px-3 py-1 text-[11px] font-semibold text-slate-400 dark:text-slate-500 truncate">
-                {contextMenu.site.name}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const id = contextMenu.site.id;
-                  setContextMenu(null);
-                  handleSelectDockTarget(id);
-                  handleRefreshAiSite(id);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <RotateCw className="h-3.5 w-3.5 text-slate-400" />
-                <span>刷新页面</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const url = contextMenu.site.url;
-                  setContextMenu(null);
-                  handleOpenAiInNewTab(url);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <ExternalLink className="h-3.5 w-3.5 text-slate-400" />
-                <span>在新标签页打开</span>
-              </button>
-              {loadedAiIds.includes(contextMenu.site.id) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const id = contextMenu.site.id;
-                    setContextMenu(null);
-                    handleUnloadAiSite(id);
-                  }}
-                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  <Power className="h-3.5 w-3.5 text-amber-500" />
-                  <span>休眠释放内存</span>
-                </button>
-              )}
-              <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-              <button
-                type="button"
-                onClick={() => {
-                  const id = contextMenu.site.id;
-                  setContextMenu(null);
-                  handleDeleteAiSite(id);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>删除此 AI</span>
-              </button>
-            </>
-          ) : contextMenu.kind === 'bookmark' ? (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  const { url, id } = contextMenu.bookmark;
-                  setContextMenu(null);
-                  void openUrl(url, 'new_tab_active', id);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <ExternalLink className="h-3.5 w-3.5 text-slate-400" />
-                <span>在新标签页打开</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const { url, id } = contextMenu.bookmark;
-                  setContextMenu(null);
-                  void openUrl(url, 'new_tab_bg', id);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <ExternalLink className="h-3.5 w-3.5 text-slate-400" />
-                <span>在后台新标签页打开</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const { url, id } = contextMenu.bookmark;
-                  setContextMenu(null);
-                  void openUrl(url, 'new_window', id);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <AppWindow className="h-3.5 w-3.5 text-slate-400" />
-                <span>在新窗口打开</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const { url, id } = contextMenu.bookmark;
-                  setContextMenu(null);
-                  void openUrl(url, 'incognito', id);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <EyeOff className="h-3.5 w-3.5 text-slate-400" />
-                <span>在无痕窗口打开</span>
-              </button>
-
-              <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-
-              <button
-                type="button"
-                onClick={() => {
-                  const id = contextMenu.bookmark.id;
-                  setContextMenu(null);
-                  locateNode(id);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <LocateFixed className="h-3.5 w-3.5 text-slate-400" />
-                <span>在目录中定位</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const b = contextMenu.bookmark;
-                  setContextMenu(null);
-                  setModal({
-                    mode: 'edit_bookmark',
-                    id: b.id,
-                    title: b.title,
-                    url: b.url,
-                  });
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <Pencil className="h-3.5 w-3.5 text-slate-400" />
-                <span>编辑书签</span>
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const url = contextMenu.bookmark.url;
-                  setContextMenu(null);
-                  try {
-                    await navigator.clipboard.writeText(url);
-                    showToast('已复制链接地址');
-                  } catch {
-                    showToast('复制失败');
-                  }
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <Copy className="h-3.5 w-3.5 text-slate-400" />
-                <span>复制链接地址</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const id = contextMenu.bookmark.id;
-                  setContextMenu(null);
-                  void togglePin(id);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                {pinnedIdSet.has(contextMenu.bookmark.id) ? (
-                  <>
-                    <PinOff className="h-3.5 w-3.5 text-amber-500" />
-                    <span>取消置顶</span>
-                  </>
-                ) : (
-                  <>
-                    <Pin className="h-3.5 w-3.5 text-slate-400" />
-                    <span>置顶到顶部</span>
-                  </>
-                )}
-              </button>
-
-              <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-
-              <button
-                type="button"
-                onClick={() => {
-                  const b = contextMenu.bookmark;
-                  setContextMenu(null);
-                  void handleDeleteBookmark(b);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>删除（移入回收站）</span>
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  const id = contextMenu.node.id;
-                  setContextMenu(null);
-                  void handleOpenAllInFolder(id);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <ExternalLink className="h-3.5 w-3.5 text-slate-400" />
-                <span>打开全部书签</span>
-              </button>
-
-              <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-
-              <button
-                type="button"
-                onClick={() => {
-                  const id = contextMenu.node.id;
-                  setContextMenu(null);
-                  void handleBookmarkCurrentTab(id);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <BookmarkPlus className="h-3.5 w-3.5 text-slate-400" />
-                <span>在此新建书签</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const id = contextMenu.node.id;
-                  setContextMenu(null);
-                  setModal({ mode: 'add_folder', parentId: id, title: '' });
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <FolderPlus className="h-3.5 w-3.5 text-slate-400" />
-                <span>新建子文件夹</span>
-              </button>
-              {!contextMenu.isProtectedRoot && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const n = contextMenu.node;
-                    setContextMenu(null);
-                    setModal({
-                      mode: 'rename_folder',
-                      id: n.id,
-                      title: n.title,
-                    });
-                  }}
-                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  <Pencil className="h-3.5 w-3.5 text-slate-400" />
-                  <span>重命名文件夹</span>
-                </button>
-              )}
-
-              <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-
-              <button
-                type="button"
-                onClick={() => {
-                  const n = contextMenu.node;
-                  setContextMenu(null);
-                  void expandOrCollapseSubtree(n, true);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
-                <span>展开全部子目录</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const n = contextMenu.node;
-                  setContextMenu(null);
-                  void expandOrCollapseSubtree(n, false);
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <Folder className="h-3.5 w-3.5 text-slate-400" />
-                <span>收起全部子目录</span>
-              </button>
-
-              {!contextMenu.isProtectedRoot && (
-                <>
-                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const n = contextMenu.node;
-                      setContextMenu(null);
-                      handleDeleteFolderTree(n);
-                    }}
-                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>删除文件夹</span>
-                  </button>
-                </>
-              )}
-            </>
-          )}
-        </div>
+        <BookmarkContextMenu
+          contextMenu={contextMenu}
+          menuRef={menuRef}
+          loadedAiIds={loadedAiIds}
+          pinnedIdSet={pinnedIdSet}
+          onClose={() => setContextMenu(null)}
+          onSelectDockTarget={handleSelectDockTarget}
+          onRefreshAiSite={handleRefreshAiSite}
+          onOpenAiInNewTab={handleOpenAiInNewTab}
+          onUnloadAiSite={handleUnloadAiSite}
+          onDeleteAiSite={handleDeleteAiSite}
+          onOpenUrl={(url, target, id) => void openUrl(url, target, id)}
+          onLocateNode={(id) => locateNode(id)}
+          onEditBookmark={openEditBookmarkModal}
+          onCopyUrl={async (url) => {
+            try {
+              await navigator.clipboard.writeText(url);
+              showToast('已复制链接地址');
+            } catch {
+              showToast('复制失败');
+            }
+          }}
+          onTogglePin={(id) => void togglePin(id)}
+          onDeleteBookmark={(b) => void handleDeleteBookmark(b)}
+          onOpenAllInFolder={(id) => void handleOpenAllInFolder(id)}
+          onBookmarkCurrentTab={(id) => void handleBookmarkCurrentTab(id)}
+          onAddSubfolder={(id) =>
+            setModal({ mode: 'add_folder', parentId: id, title: '' })
+          }
+          onEditFolder={openEditFolderModal}
+          onExpandSubtree={(n, expand) => void expandOrCollapseSubtree(n, expand)}
+          onDeleteFolderTree={handleDeleteFolderTree}
+        />
       )}
 
-      {/* Lightweight Add/Edit Modal (root-level so it works in both Bookmarks & AI views) */}
       {modal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3">
-          <form
-            onSubmit={handleSubmitModal}
-            className="w-full max-w-xs rounded-2xl bg-white dark:bg-slate-900 p-4 shadow-xl border border-slate-200 dark:border-slate-700 space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {modal.mode === 'add_bookmark'
-                  ? '收藏书签'
-                  : modal.mode === 'edit_bookmark'
-                    ? '编辑书签'
-                    : modal.mode === 'add_folder'
-                      ? '新建文件夹'
-                      : modal.mode === 'add_ai_site'
-                        ? '添加到 AI 侧栏'
-                        : '重命名文件夹'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setModal(null)}
-                className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                名称
-              </label>
-              <input
-                type="text"
-                autoFocus
-                value={modal.title}
-                onChange={(e) => setModal({ ...modal, title: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-              />
-            </div>
-
-            {(modal.mode === 'add_bookmark' ||
-              modal.mode === 'edit_bookmark' ||
-              modal.mode === 'add_ai_site') && (
-              <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                  链接地址
-                </label>
-                <input
-                  type="url"
-                  required
-                  value={modal.url}
-                  onChange={(e) => setModal({ ...modal, url: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-                />
-              </div>
-            )}
-
-            {modal.mode === 'add_bookmark' && (
-              <FolderTreePicker
-                roots={roots}
-                selectedFolderId={modal.parentId}
-                onSelect={(folderId) =>
-                  setModal({ ...modal, parentId: folderId })
-                }
-              />
-            )}
-
-            {modal.mode === 'add_bookmark' && duplicateMatches.length > 0 && (
-              <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/40 p-2.5 space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-                  <span>
-                    该网页已收藏过（{duplicateMatches.length} 处）
-                  </span>
-                </div>
-                <div className="max-h-24 overflow-y-auto space-y-1">
-                  {duplicateMatches.map((match) => (
-                    <div
-                      key={match.id}
-                      className="flex items-center justify-between gap-2 rounded-lg bg-white/80 dark:bg-slate-900/70 px-2 py-1 text-[11px]"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium text-slate-700 dark:text-slate-200">
-                          {match.title}
-                        </div>
-                        <div className="truncate text-[10px] text-slate-400 dark:text-slate-500">
-                          {match.folderPath.join(' / ') || '根目录'}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setModal(null);
-                          setActiveDockId('bookmarks');
-                          void saveActiveDockId('bookmarks');
-                          locateNode(match.id);
-                        }}
-                        className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-amber-100 dark:bg-amber-900/60 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-200 dark:hover:bg-amber-800/80 cursor-pointer transition-colors"
-                        title="定位到已收藏书签"
-                      >
-                        <LocateFixed className="h-3 w-3" />
-                        <span>定位</span>
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setModal(null)}
-                className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 cursor-pointer"
-              >
-                {modal.mode === 'add_bookmark' && duplicateMatches.length > 0
-                  ? '仍要保存'
-                  : '确定'}
-              </button>
-            </div>
-          </form>
-        </div>
+        <BookmarkModal
+          modal={modal}
+          roots={roots}
+          duplicateMatches={duplicateMatches}
+          editFolderDisabledIds={editFolderDisabledIds}
+          submitting={modalSubmitting}
+          onChange={setModal}
+          onClose={() => setModal(null)}
+          onSubmit={handleSubmitModal}
+          onCreateSubfolder={handleCreateSubfolderInPicker}
+          onLocateDuplicate={(id) => {
+            setModal(null);
+            setActiveDockId('bookmarks');
+            void saveActiveDockId('bookmarks');
+            locateNode(id);
+          }}
+        />
       )}
 
       {tabSessionsOpen && (

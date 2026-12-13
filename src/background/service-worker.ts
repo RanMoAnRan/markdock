@@ -7,6 +7,9 @@ import {
   handleRecycleBinMessage,
   isRecycleBinMessage,
 } from './recycleBinHandler';
+import { handleTodoMessage, registerTodoReminders } from './todoReminders';
+
+registerTodoReminders();
 
 let panelBehaviorConfigured = false;
 
@@ -47,6 +50,10 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === 'UPDATE_TODOS') {
+    void handleTodoMessage(message).then(sendResponse);
+    return true;
+  }
   if (!isRecycleBinMessage(message)) {
     return undefined;
   }

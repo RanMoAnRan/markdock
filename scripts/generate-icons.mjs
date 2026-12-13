@@ -34,60 +34,100 @@ function makeChunk(type, data) {
   return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
 
+function isInsideBookmark(nx, ny) {
+  const left = 0.26;
+  const right = 0.74;
+  const top = 0.17;
+  const bottom = 0.83;
+  const notchDepth = 0.16;
+  const topRadius = 0.045;
+
+  if (nx < left || nx > right || ny < top || ny > bottom) {
+    return false;
+  }
+
+  // Subtle rounded top corners
+  if (ny < top + topRadius) {
+    if (nx < left + topRadius) {
+      return Math.hypot(nx - (left + topRadius), ny - (top + topRadius)) <= topRadius;
+    }
+    if (nx > right - topRadius) {
+      return Math.hypot(nx - (right - topRadius), ny - (top + topRadius)) <= topRadius;
+    }
+  }
+
+  // V-notch at the bottom
+  const halfWidth = (right - left) * 0.5;
+  const notchY = bottom - (halfWidth - Math.abs(nx - 0.5)) * (notchDepth / halfWidth);
+  return ny <= notchY;
+}
+
 function renderIcon(size) {
   const raw = Buffer.alloc(size * (size * 4 + 1));
   const r = size * 0.22;
+  const samples = 4;
+  const totalSamples = samples * samples;
 
   for (let y = 0; y < size; y++) {
     const rowStart = y * (size * 4 + 1);
     raw[rowStart] = 0; // filter type 0
     for (let x = 0; x < size; x++) {
       const px = rowStart + 1 + x * 4;
-      const nx = (x + 0.5) / size;
-      const ny = (y + 0.5) / size;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumA = 0;
 
-      // Rounded rect distance
-      const cx = Math.max(r, Math.min(size - r, x + 0.5));
-      const cy = Math.max(r, Math.min(size - r, y + 0.5));
-      const dist = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+      for (let sy = 0; sy < samples; sy++) {
+        for (let sx = 0; sx < samples; sx++) {
+          const pxPos = x + (sx + 0.5) / samples;
+          const pyPos = y + (sy + 0.5) / samples;
+          const nx = pxPos / size;
+          const ny = pyPos / size;
 
-      if (dist > r) {
+          // Rounded rect distance
+          const cx = Math.max(r, Math.min(size - r, pxPos));
+          const cy = Math.max(r, Math.min(size - r, pyPos));
+          const dist = Math.hypot(pxPos - cx, pyPos - cy);
+
+          if (dist > r) {
+            continue;
+          }
+
+          let R;
+          let G;
+          let B;
+          if (isInsideBookmark(nx, ny)) {
+            R = 255;
+            G = 255;
+            B = 255;
+          } else {
+            // Indigo-to-blue gradient background
+            const t = (nx + ny) * 0.5;
+            R = 37 + (79 - 37) * t;
+            G = 99 + (70 - 99) * t;
+            B = 235 + (229 - 235) * t;
+          }
+
+          sumR += R;
+          sumG += G;
+          sumB += B;
+          sumA += 255;
+        }
+      }
+
+      if (sumA === 0) {
         raw[px] = 0;
         raw[px + 1] = 0;
         raw[px + 2] = 0;
         raw[px + 3] = 0;
-        continue;
+      } else {
+        const covered = sumA / 255;
+        raw[px] = Math.round(sumR / covered);
+        raw[px + 1] = Math.round(sumG / covered);
+        raw[px + 2] = Math.round(sumB / covered);
+        raw[px + 3] = Math.round(sumA / totalSamples);
       }
-
-      // Indigo-to-blue gradient background
-      const t = (nx + ny) * 0.5;
-      let R = Math.round(37 + (79 - 37) * t);
-      let G = Math.round(99 + (70 - 99) * t);
-      let B = Math.round(235 + (229 - 235) * t);
-      let A = dist > r - 1 ? Math.round(255 * Math.max(0, r - dist)) : 255;
-
-      // White bookmark ribbon silhouette inside
-      const inBookmarkX = nx >= 0.3 && nx <= 0.7;
-      const inBookmarkTop = ny >= 0.2 && ny <= 0.78;
-      const notchY = 0.78 - (0.5 - Math.abs(nx - 0.5)) * 0.6;
-      const inBookmark = inBookmarkX && inBookmarkTop && ny <= notchY;
-
-      // Small emerald checkmark/sparkle badge at bottom-right
-      const badgeDist = Math.hypot(nx - 0.73, ny - 0.73);
-      if (badgeDist <= 0.16) {
-        R = 16;
-        G = 185;
-        B = 129;
-      } else if (inBookmark) {
-        R = 255;
-        G = 255;
-        B = 255;
-      }
-
-      raw[px] = R;
-      raw[px + 1] = G;
-      raw[px + 2] = B;
-      raw[px + 3] = A;
     }
   }
 

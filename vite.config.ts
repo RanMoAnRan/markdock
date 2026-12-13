@@ -13,6 +13,7 @@ export default defineConfig({
         index: resolve(__dirname, 'index.html'),
         sidepanel: resolve(__dirname, 'sidepanel.html'),
         toolbox: resolve(__dirname, 'toolbox.html'),
+        todos: resolve(__dirname, 'todos.html'),
         'service-worker': resolve(__dirname, 'src/background/service-worker.ts'),
       },
       output: {

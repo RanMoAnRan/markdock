@@ -30,6 +30,15 @@ function matchPinyinRange(
   return null;
 }
 
+export function matchesQueryText(text: string, query: string): boolean {
+  const tokens = tokenize(query);
+  if (tokens.length === 0) return true;
+  const lower = text.toLowerCase();
+  return tokens.every(
+    (token) => lower.includes(token) || matchPinyinRange(text, token) !== null,
+  );
+}
+
 export function searchBookmarks(
   bookmarks: BookmarkItem[],
   query: string,
